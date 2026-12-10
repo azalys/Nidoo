@@ -1,12 +1,20 @@
 /*
- * Widget "Poubelles" (1×1) : quelle poubelle sortir ce soir (jaune ou noire).
+ * Widget "Poubelles" (1×1) : quelle poubelle sortir (jaune ou noire).
  *
  * Réglages (⚙️) : pour chaque poubelle, les jours de ramassage, et si c'est toutes
- * les semaines ou une semaine sur deux (semaines paires ou impaires du calendrier).
+ * les semaines ou une semaine sur deux.
  *
  * Affichage :
  *   - la veille d'un ramassage : "Ce soir" + la (ou les) poubelle(s) à sortir ;
- *   - sinon : la prochaine poubelle et son jour.
+ *   - le jour du ramassage, jusqu'à 23 h 30 : "Aujourd'hui" + la poubelle ;
+ *   - sinon : la prochaine poubelle et le soir où la sortir.
+ *
+ * Une semaine sur deux : on compte les semaines à la suite depuis une semaine de
+ * référence, sans jamais repartir à zéro. (Avant, on regardait si le numéro de semaine
+ * du calendrier était pair ou impair : ça cassait les années à 53 semaines, comme 2026,
+ * où la semaine 53 et la semaine 1 qui suit sont toutes les deux impaires.)
+ * Les valeurs enregistrées restent 'paires' / 'impaires' : jusqu'à fin 2026 elles
+ * tombent sur les mêmes semaines qu'avant, donc les réglages existants restent bons.
  */
 (function () {
   const POUBELLES = [
@@ -15,19 +23,36 @@
   ];
   const JOURS = ['dimanche', 'lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi'];
 
-  const FREQUENCES = [
-    { valeur: 'toutes', libelle: 'Toutes les semaines' },
-    { valeur: 'paires', libelle: 'Semaines paires seulement' },
-    { valeur: 'impaires', libelle: 'Semaines impaires seulement' },
-  ];
+  // Le jour du ramassage, la poubelle reste affichée jusqu'à cette heure-là.
+  const FIN_DU_JOUR = { heure: 23, minute: 30 };
 
-  // Numéro de la semaine dans l'année (norme ISO, celle des calendriers en France).
-  function numeroSemaine(date) {
-    const d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
-    const jour = d.getUTCDay() || 7;
-    d.setUTCDate(d.getUTCDate() + 4 - jour);
-    const debutAnnee = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
-    return Math.ceil(((d - debutAnnee) / 86400000 + 1) / 7);
+  // Lundi de référence : semaine 1 de 2026 (impaire au calendrier).
+  const LUNDI_REFERENCE = Date.UTC(2025, 11, 29);
+  const UNE_SEMAINE = 7 * 86400000;
+
+  // Nombre de semaines écoulées depuis le lundi de référence (en jours "calendrier",
+  // pour ne pas être gêné par le changement d'heure).
+  function indexSemaine(date) {
+    const jour = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+    const lundi = jour - ((date.getDay() + 6) % 7) * 86400000;
+    return Math.round((lundi - LUNDI_REFERENCE) / UNE_SEMAINE);
+  }
+
+  // 'paires' / 'impaires' : une semaine sur deux, en alternance continue.
+  // Index pair = semaine "impaire" (comme la semaine 1 de 2026), index impair = "paire".
+  function semaineDe(date) {
+    return indexSemaine(date) % 2 === 0 ? 'impaires' : 'paires';
+  }
+
+  // Les choix de fréquence, recalculés à chaque ouverture des réglages pour dire
+  // laquelle des deux alternances tombe cette semaine.
+  function frequences() {
+    const cetteSemaine = semaineDe(new Date());
+    return [
+      { valeur: 'toutes', libelle: 'Toutes les semaines' },
+      { valeur: cetteSemaine, libelle: 'Une semaine sur deux, dont cette semaine' },
+      { valeur: cetteSemaine === 'paires' ? 'impaires' : 'paires', libelle: 'Une semaine sur deux, dont la semaine prochaine' },
+    ];
   }
 
   // Cette poubelle est-elle ramassée ce jour-là ?
@@ -36,14 +61,18 @@
     const jourIso = date.getDay() || 7; // 1 = lundi … 7 = dimanche
     if (!jours.includes(jourIso)) return false;
     const frequence = donnees[poubelle.cle + '_frequence'] || 'toutes';
-    if (frequence === 'toutes') return true;
-    const paire = numeroSemaine(date) % 2 === 0;
-    return frequence === 'paires' ? paire : !paire;
+    return frequence === 'toutes' || frequence === semaineDe(date);
   }
 
   function dansNJours(n) {
     const d = new Date();
     return new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
+  }
+
+  // Après 23 h 30, le ramassage du jour est passé.
+  function journeeFinie() {
+    const d = new Date();
+    return d.getHours() * 60 + d.getMinutes() >= FIN_DU_JOUR.heure * 60 + FIN_DU_JOUR.minute;
   }
 
   function bac(poubelle) {
@@ -57,12 +86,11 @@
       cle: p.cle + '_frequence',
       libelle: `Poubelle ${p.nom.toLowerCase()} : fréquence`,
       type: 'choix',
-      options: FREQUENCES,
-      // Pour savoir quoi choisir : la semaine en cours (calculée à l'ouverture de Nidoo).
-      aide: (() => {
-        const n = numeroSemaine(new Date());
-        return `Cette semaine est la semaine ${n} (${n % 2 === 0 ? 'paire' : 'impaire'}).`;
-      })(),
+      // Lu à chaque ouverture des réglages : "cette semaine" reste juste même si
+      // Nidoo reste ouvert plusieurs jours.
+      get options() {
+        return frequences();
+      },
     });
   });
 
@@ -76,10 +104,15 @@
     reglages,
 
     afficher(zone, widget) {
-      let jourAffiche = null;
+      let etatAffiche = null;
+
+      // Ce qui change l'affichage : le jour, et le passage de 23 h 30.
+      function etat() {
+        return new Date().toDateString() + (journeeFinie() ? ' fin' : '');
+      }
 
       function dessiner() {
-        jourAffiche = new Date().toDateString();
+        etatAffiche = etat();
         const d = widget.donnees;
 
         // Rien de réglé ?
@@ -88,7 +121,7 @@
           return;
         }
 
-        // Demain : on la sort ce soir.
+        // Ramassage demain : on la sort ce soir (prioritaire : il y a quelque chose à faire).
         const demain = POUBELLES.filter((p) => ramassee(d, p, dansNJours(1)));
         if (demain.length) {
           zone.innerHTML = `
@@ -96,6 +129,18 @@
               <div class="poubelle-titre">Ce soir 🌙</div>
               <div class="poubelle-bacs">${demain.map(bac).join('')}</div>
               <div class="poubelle-quand">Sortir ${demain.map((p) => 'la ' + p.nom.toLowerCase()).join(' et ')}</div>
+            </div>`;
+          return;
+        }
+
+        // Ramassage aujourd'hui : elle reste affichée jusqu'à 23 h 30.
+        const aujourdhui = journeeFinie() ? [] : POUBELLES.filter((p) => ramassee(d, p, dansNJours(0)));
+        if (aujourdhui.length) {
+          zone.innerHTML = `
+            <div class="poubelle">
+              <div class="poubelle-titre">Aujourd'hui</div>
+              <div class="poubelle-bacs">${aujourdhui.map(bac).join('')}</div>
+              <div class="poubelle-quand">${aujourdhui.map((p) => p.nom).join(' + ')} · ramassage</div>
             </div>`;
           return;
         }
@@ -121,8 +166,8 @@
       }
 
       dessiner();
-      // Toutes les 10 minutes : si on a changé de jour, on redessine.
-      const minuteur = setInterval(() => new Date().toDateString() !== jourAffiche && dessiner(), 10 * 60 * 1000);
+      // Chaque minute : si on a changé de jour ou passé 23 h 30, on redessine.
+      const minuteur = setInterval(() => etat() !== etatAffiche && dessiner(), 60 * 1000);
       return () => clearInterval(minuteur);
     },
   });
